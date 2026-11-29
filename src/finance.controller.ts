@@ -43,6 +43,8 @@ import {
 import { decimal, money } from "./math";
 import { orderBalance, orderInclude } from "./math";
 import { inventory } from "./inventory";
+import { inventoryValuation } from "./inventory-value";
+import { deliveryBalances } from "./business-position";
 type Tx = Prisma.TransactionClient;
 // Categories the ledger fills by itself from cobros and facturas.
 const AUTOMATIC = ["SALE", "PRODUCT_PURCHASE", "TIPS"];
@@ -858,19 +860,12 @@ export class FinanceController {
     const total = decimal(body.ariel).add(body.maria);
     if (total.lte(0))
       throw new BadRequestException("El reparto debe ser mayor que cero.");
-    const available = decimal(
-      summarize((await this.lines()).map(toEntry)).available,
-    );
     return this.db.$transaction(async (tx) => {
       const prior = await tx.financeMovement.findMany({
         where: { groupId: body.id },
         include: movementInclude,
       });
       if (prior.length) return prior.map(fromMovement);
-      if (total.gt(available))
-        throw new BadRequestException(
-          `Solo hay L ${money(available)} de ganancia disponible para repartir.`,
-        );
       const category = await this.systemCategory(tx, "PROFIT_DISTRIBUTION");
       const rows = [];
       for (const owner of OWNERS) {
@@ -941,6 +936,14 @@ export class FinanceController {
           )
           .add(balances.reduce((s, b) => s.add(b.credit), decimal(0)));
         const lots = await inventory(tx, asOf);
+        const valuation = inventoryValuation(lots, asOf);
+        const delivery = deliveryBalances(orders);
+        const resources = decimal(current.cashExpected)
+          .add(valuation.total.cost)
+          .add(delivery.deliveredReceivables);
+        const obligations = customerCredit
+          .add(delivery.orderAdvances)
+          .add(current.owedToOwnersTotal);
         return {
           asOf,
           cash: current.cashExpected,
@@ -948,18 +951,12 @@ export class FinanceController {
             balances.reduce((s, b) => s.add(b.balance), decimal(0)),
           ),
           customerCredit: money(customerCredit),
-          inventoryValue: money(
-            lots
-              .filter(
-                (l) =>
-                  l.expiryStatus !== "EXPIRED" &&
-                  new Date(l.receivedAt) <= asOf,
-              )
-              .reduce(
-                (s, l) => s.add(decimal(l.onHand).mul(l.unitCost)),
-                decimal(0),
-              ),
-          ),
+          inventoryValue: valuation.total.cost,
+          inventory: valuation,
+          ...delivery,
+          resources: money(resources),
+          obligations: money(obligations),
+          netResources: money(resources.sub(obligations)),
           owedToOwners: current.owedToOwnersTotal,
           pendingRecurring: allTime.pendingRecurring,
         };

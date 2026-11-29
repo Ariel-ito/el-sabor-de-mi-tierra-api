@@ -210,8 +210,9 @@ rec=good('PATCH',f"/finance/recurring/{rec['id']}",{'version':rec['version'],'de
 left=[l for l in good('GET','/finance/ledger?month=2026-10')['pending'] if l['recurringId']==rec['id']]
 check(len(left)==1 and left[0]['amount']=='320.00','template edits reach pending periods only')
 avail=float(good('GET','/finance/summary')['allTime']['available'])
-check(call('POST','/finance/distributions',{'id':uid(),'date':'2026-10-01T12:00:00Z','ariel':f"{max(avail,0)+1:.2f}",'maria':'0'})[0]==400,'cannot distribute beyond available profit')
-if avail<20:good('POST','/finance/movements',{'id':uid(),'kind':'INCOME','date':'2026-10-01T12:00:00Z','amount':f"{20-avail:.2f}",'categoryId':next(x for x in cats if x['name']=='Otros ingresos')['id'],'description':'Ajuste prueba '+u})
+over=good('POST','/finance/distributions',{'id':uid(),'date':'2026-10-01T12:00:00Z','ariel':f"{max(avail,0)+1:.2f}",'maria':'0'})
+check(float(good('GET','/finance/summary')['allTime']['available'])<0,'a partner payment can exceed the calculated balance')
+good('DELETE',f"/finance/movements/{over[0]['id']}?version={over[0]['version']}")
 s0=good('GET','/finance/summary')
 gid=uid();parts=good('POST','/finance/distributions',{'id':gid,'date':'2026-10-01T12:00:00Z','ariel':'5','maria':'5'})
 s1=good('GET','/finance/summary')

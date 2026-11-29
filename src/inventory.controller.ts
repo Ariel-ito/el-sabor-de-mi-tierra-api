@@ -19,17 +19,23 @@ import { audit, AuthGuard, AuthRequest, Db } from "./core";
 import { LotExpiryDto, WithdrawalDto } from "./dto";
 import { allocateStock, inventory, stockLock } from "./inventory";
 import { decimal } from "./math";
+import { inventoryValuation } from "./inventory-value";
 @ApiBearerAuth()
 @Controller()
 @UseGuards(AuthGuard)
 export class InventoryController {
   constructor(@Inject(Db) private db: Db) {}
   @Get("inventory") async stock() {
+    return (await this.overview()).lots;
+  }
+  @Get("inventory/overview") async overview() {
     return this.db.$transaction(
       async (tx) => {
         await stockLock(tx);
         await allocateStock(tx);
-        return inventory(tx);
+        const asOf = new Date();
+        const lots = await inventory(tx, asOf);
+        return { lots, valuation: inventoryValuation(lots, asOf) };
       },
       { timeout: 15000 },
     );

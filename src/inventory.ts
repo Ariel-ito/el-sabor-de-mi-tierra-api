@@ -1,6 +1,6 @@
 import { BadRequestException, ConflictException } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
-import { decimal } from "./math";
+import { decimal, saleTotal } from "./math";
 import { stockFirstWithinOrders } from "./order-allocation";
 // All inventory/order mutations acquire this lock before any row locks.
 // Serializes the small private workspace and prevents overselling across cycles.
@@ -15,7 +15,13 @@ const lotInclude = {
     },
   },
   receipt: true,
-  allocations: true,
+  allocations: {
+    include: {
+      orderItem: {
+        select: { quantity: true, unitPrice: true, totalAmount: true },
+      },
+    },
+  },
   withdrawals: true,
 } as const;
 const hnDay = (d: Date) => Math.floor((d.getTime() - 6 * 3600000) / 86400000);
@@ -77,6 +83,21 @@ export async function inventory(tx: Prisma.TransactionClient, at = new Date()) {
       delivered: delivered.toString(),
       onHand: l.quantity.sub(delivered).sub(withdrawn).toString(),
       unitCost: l.effectiveUnitCost.toString(),
+      salePrice: l.purchaseItem.product.salePrice.toString(),
+      // Only stock still awaiting delivery, at the line's agreed total.
+      // Keep precision until the valuation sums all lots and rounds to cents.
+      reservedSaleValue: l.allocations
+        .reduce(
+          (sum, a) =>
+            sum.add(
+              a.quantity
+                .sub(a.delivered)
+                .mul(saleTotal(a.orderItem))
+                .div(a.orderItem.quantity),
+            ),
+          decimal(0),
+        )
+        .toString(),
       withdrawals: l.withdrawals,
       ...expiry(l.expiresAt, l.purchaseItem.product, at),
     };
