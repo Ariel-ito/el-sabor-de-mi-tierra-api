@@ -18,7 +18,20 @@ const lotInclude = {
   allocations: {
     include: {
       orderItem: {
-        select: { quantity: true, unitPrice: true, totalAmount: true },
+        select: {
+          quantity: true,
+          unitPrice: true,
+          totalAmount: true,
+          order: {
+            select: {
+              id: true,
+              kind: true,
+              createdAt: true,
+              customer: { select: { id: true, name: true } },
+              round: { select: { id: true, name: true } },
+            },
+          },
+        },
       },
     },
   },
@@ -80,6 +93,29 @@ export async function inventory(tx: Prisma.TransactionClient, at = new Date()) {
           ? "0"
           : l.quantity.sub(assigned).sub(withdrawn).toString(),
       reserved: assigned.sub(delivered).toString(),
+      // Completed allocations stay for costing/history, but are not reserves.
+      reservations: l.allocations
+        .filter((a) => a.quantity.gt(a.delivered))
+        .sort(
+          (a, b) =>
+            a.orderItem.order.createdAt.getTime() -
+              b.orderItem.order.createdAt.getTime() ||
+            a.orderItem.order.id.localeCompare(b.orderItem.order.id) ||
+            a.id.localeCompare(b.id),
+        )
+        .map((a) => ({
+          allocationId: a.id,
+          orderId: a.orderItem.order.id,
+          orderItemId: a.orderItemId,
+          kind: a.orderItem.order.kind,
+          createdAt: a.orderItem.order.createdAt,
+          customer: a.orderItem.order.customer,
+          round: a.orderItem.order.round,
+          orderedQuantity: a.orderItem.quantity.toString(),
+          allocatedQuantity: a.quantity.toString(),
+          deliveredQuantity: a.delivered.toString(),
+          reservedQuantity: a.quantity.sub(a.delivered).toString(),
+        })),
       delivered: delivered.toString(),
       onHand: l.quantity.sub(delivered).sub(withdrawn).toString(),
       unitCost: l.effectiveUnitCost.toString(),
