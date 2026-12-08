@@ -214,16 +214,21 @@ export function cycleCosts(roundId: string, orders: any[], allLots: Lot[]) {
       rows.set(item.productId, row);
     }
   }
-  // Each product's loss and samples, at the cost of the cycle's lots.
-  const wasted = new Map<string, { loss: D; sample: D }>();
+  // Every non-sale inventory exit, at the cost of the cycle's lots.
+  const wasted = new Map<string, { loss: D; sample: D; personal: D }>();
   for (const lot of lots) {
     if (lot.roundId !== roundId) continue;
     for (const w of lot.withdrawals || []) {
-      if (w.reason !== "LOSS" && w.reason !== "SAMPLE") continue;
-      const row = wasted.get(lot.productId) ?? { loss: zero(), sample: zero() };
+      if (!["LOSS", "SAMPLE", "PERSONAL"].includes(w.reason)) continue;
+      const row = wasted.get(lot.productId) ?? {
+        loss: zero(),
+        sample: zero(),
+        personal: zero(),
+      };
       const cost = decimal(w.quantity).mul(lot.unitCost);
       if (w.reason === "LOSS") row.loss = row.loss.add(cost);
-      else row.sample = row.sample.add(cost);
+      else if (w.reason === "SAMPLE") row.sample = row.sample.add(cost);
+      else row.personal = row.personal.add(cost);
       wasted.set(lot.productId, row);
       if (!rows.has(lot.productId) && lot.name)
         rows.set(lot.productId, {
@@ -257,11 +262,9 @@ export function cycleCosts(roundId: string, orders: any[], allLots: Lot[]) {
   return {
     absorbed: lost,
     // Agreed sales minus cost of what was sold and of what was lost or given.
-    result:
-      costing.unitCost === null ||
-      !decimal(costing.costSources.missing).isZero()
-        ? null
-        : money(total.sales.sub(total.cost).sub(lost.total)),
+    result: !decimal(costing.costSources.missing).isZero()
+      ? null
+      : money(total.sales.sub(total.cost).sub(lost.total)),
     costing,
     productCosts: [...rows.values()]
       .sort((a, b) => b.sales.comparedTo(a.sales))
@@ -274,6 +277,7 @@ export function cycleCosts(roundId: string, orders: any[], allLots: Lot[]) {
         ...view(r),
         loss: money(wasted.get(r.productId)?.loss ?? zero()),
         sample: money(wasted.get(r.productId)?.sample ?? zero()),
+        personal: money(wasted.get(r.productId)?.personal ?? zero()),
       })),
     customerCosts: [...buyers.values()]
       .sort((a, b) => b.sales.comparedTo(a.sales))

@@ -45,6 +45,11 @@ import { orderBalance, orderInclude } from "./math";
 import { inventory } from "./inventory";
 import { inventoryValuation } from "./inventory-value";
 import { deliveryBalances } from "./business-position";
+import {
+  cashPosition,
+  cycleCashCuts,
+  realizedEarnings,
+} from "./finance-balance";
 type Tx = Prisma.TransactionClient;
 // Categories the ledger fills by itself from cobros and facturas.
 const AUTOMATIC = ["SALE", "PRODUCT_PURCHASE", "TIPS"];
@@ -513,10 +518,20 @@ export class FinanceController {
       throw new BadRequestException(
         "Indica si al dueño se le devuelve el dinero o si lo aporta al negocio.",
       );
-    const owner =
-      category.systemKey === "OWNER_CONTRIBUTION" ? (body.owner ?? null) : null;
-    if (category.systemKey === "OWNER_CONTRIBUTION" && !owner)
-      throw new BadRequestException("Indica qué dueño hizo el aporte.");
+    const ownerMovement = [
+      "OWNER_CONTRIBUTION",
+      "OWNER_ADVANCE",
+      "OWNER_REPAYMENT",
+    ].includes(category.systemKey ?? "");
+    const owner = ownerMovement ? (body.owner ?? null) : null;
+    if (ownerMovement && !owner)
+      throw new BadRequestException(
+        "Indica a qué socio corresponde este movimiento.",
+      );
+    if (category.systemKey === "OWNER_REPAYMENT" && paidBy !== "BUSINESS")
+      throw new BadRequestException(
+        "La devolución de un adelanto se paga con dinero del negocio.",
+      );
     if (
       body.roundId &&
       !(await tx.round.findUnique({ where: { id: body.roundId } }))
@@ -552,6 +567,7 @@ export class FinanceController {
     @Req() req: AuthRequest,
   ) {
     return this.db.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(7300930)`;
       const prior = await tx.financeMovement.findUnique({
         where: { id: body.id },
         include: movementInclude,
@@ -562,6 +578,7 @@ export class FinanceController {
         data: { id: body.id, ...data },
         include: movementInclude,
       });
+      await this.validateAdvances(tx);
       await audit(
         tx,
         req.actor.id,
@@ -573,6 +590,39 @@ export class FinanceController {
       );
       return fromMovement(created);
     });
+  }
+  private async validateAdvances(tx: Tx) {
+    const rows = await tx.financeMovement.findMany({
+      where: {
+        status: "PAID",
+        category: { systemKey: { in: ["OWNER_ADVANCE", "OWNER_REPAYMENT"] } },
+      },
+      include: { category: true },
+    });
+    rows.sort(
+      (a, b) =>
+        a.date.getTime() - b.date.getTime() ||
+        Number(a.category.systemKey === "OWNER_REPAYMENT") -
+          Number(b.category.systemKey === "OWNER_REPAYMENT") ||
+        a.id.localeCompare(b.id),
+    );
+    const balances = new Map<string, Prisma.Decimal>();
+    for (const row of rows) {
+      if (!row.owner)
+        throw new BadRequestException(
+          "El adelanto o devolución debe indicar el socio.",
+        );
+      const balance = (balances.get(row.owner) ?? decimal(0)).add(
+        row.category.systemKey === "OWNER_ADVANCE"
+          ? row.amount
+          : row.amount.neg(),
+      );
+      if (balance.lt(0))
+        throw new BadRequestException(
+          "La devolución supera los adelantos pendientes de ese socio en esa fecha. Revisa el monto y la fecha del adelanto.",
+        );
+      balances.set(row.owner, balance);
+    }
   }
   private async current(tx: Tx, id: string, version: number) {
     const movement = await tx.financeMovement.findUnique({
@@ -590,6 +640,7 @@ export class FinanceController {
     @Req() req: AuthRequest,
   ) {
     return this.db.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(7300930)`;
       const before = await this.current(tx, id, body.version);
       if (before.groupId)
         throw new BadRequestException(
@@ -608,6 +659,7 @@ export class FinanceController {
         },
         include: movementInclude,
       });
+      await this.validateAdvances(tx);
       await audit(
         tx,
         req.actor.id,
@@ -628,6 +680,7 @@ export class FinanceController {
     @Req() req: AuthRequest,
   ) {
     return this.db.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(7300930)`;
       const before = await this.current(tx, id, version);
       if (before.recurringId) {
         const after = await tx.financeMovement.update({
@@ -647,6 +700,7 @@ export class FinanceController {
       }
       const where = before.groupId ? { groupId: before.groupId } : { id };
       await tx.financeMovement.deleteMany({ where });
+      await this.validateAdvances(tx);
       await audit(tx, req.actor.id, "FinanceMovement", id, "DELETE", before, {
         deleted: true,
       });
@@ -754,9 +808,13 @@ export class FinanceController {
     if (!category || !category.active || category.kind !== "EXPENSE")
       throw new BadRequestException("Elige una categoría de gasto activa.");
     if (
-      ["PRODUCT_PURCHASE", "PROFIT_DISTRIBUTION"].includes(
-        category.systemKey ?? "",
-      )
+      [
+        "PRODUCT_PURCHASE",
+        "PROFIT_DISTRIBUTION",
+        "OWNER_ADVANCE",
+        "OWNER_REPAYMENT",
+        "OWNER_CONTRIBUTION",
+      ].includes(category.systemKey ?? "")
     )
       throw new BadRequestException(
         "Esa categoría no admite gastos recurrentes.",
@@ -906,23 +964,49 @@ export class FinanceController {
   @Get("summary") async summary(@Query("month") month?: string) {
     await this.generateRecurring();
     const selected = validMonth(month);
-    const all = await this.lines();
-    const allTime = summarize(all.map(toEntry));
-    const position = await this.db.$transaction(
+    const asOf = new Date();
+    const snapshot = await this.db.$transaction(
       async (tx) => {
-        const asOf = new Date();
-        const current = summarize(
-          (await this.lines(undefined, undefined, tx))
-            .filter((l) => l.date <= asOf)
-            .map(toEntry),
-        );
-        const orders = await tx.order.findMany({
-          where: { cancelledAt: null },
-          include: orderInclude,
-        });
-        const credits = await tx.customerCredit.findMany({
-          where: { voidedAt: null },
-        });
+        const [rawLines, orders, credits, lots, rounds] = await Promise.all([
+          this.lines(undefined, undefined, tx),
+          tx.order.findMany({
+            where: { cancelledAt: null, createdAt: { lte: asOf } },
+            include: {
+              ...orderInclude,
+              payments: {
+                where: { paidAt: { lte: asOf } },
+                orderBy: { paidAt: "asc" },
+              },
+              accountEntries: {
+                where: { kind: "OVERPAY", voidedAt: null, date: { lte: asOf } },
+              },
+              items: {
+                include: {
+                  product: true,
+                  supplier: true,
+                  allocations: { include: { receiptItem: true } },
+                },
+              },
+            },
+          }),
+          tx.customerCredit.findMany({
+            where: { voidedAt: null, date: { lte: asOf } },
+          }),
+          inventory(tx, asOf),
+          tx.round.findMany({
+            select: { id: true, name: true, opensAt: true, closesAt: true },
+          }),
+        ]);
+        const all = rawLines
+          .filter((l) => l.date <= asOf)
+          .map((l) => ({
+            ...l,
+            reimbursedAt:
+              l.reimbursedAt && l.reimbursedAt <= asOf ? l.reimbursedAt : null,
+          }));
+        const entries = all.map(toEntry);
+        const current = summarize(entries);
+        const cash = cashPosition(entries, asOf);
         const balances = orders.map(orderBalance);
         const customerCredit = credits
           .reduce(
@@ -935,39 +1019,83 @@ export class FinanceController {
             decimal(0),
           )
           .add(balances.reduce((s, b) => s.add(b.credit), decimal(0)));
-        const lots = await inventory(tx, asOf);
         const valuation = inventoryValuation(lots, asOf);
         const delivery = deliveryBalances(orders);
-        const resources = decimal(current.cashExpected)
+        const ownBalance = decimal(cash.ownBalance);
+        const availableBalance = ownBalance
+          .sub(customerCredit)
+          .sub(delivery.orderAdvances)
+          .sub(current.pendingRecurring);
+        const resources = decimal(cash.cash)
           .add(valuation.total.cost)
           .add(delivery.deliveredReceivables);
         const obligations = customerCredit
           .add(delivery.orderAdvances)
-          .add(current.owedToOwnersTotal);
-        return {
-          asOf,
-          cash: current.cashExpected,
-          receivables: money(
-            balances.reduce((s, b) => s.add(b.balance), decimal(0)),
+          .add(cash.owedToOwners);
+        const earnings = realizedEarnings(
+          orders,
+          entries,
+          lots.flatMap((l) =>
+            l.withdrawals.map((w) => ({
+              reason: w.reason,
+              quantity: w.quantity,
+              unitCost: l.unitCost,
+              date: w.createdAt,
+            })),
           ),
-          customerCredit: money(customerCredit),
-          inventoryValue: valuation.total.cost,
-          inventory: valuation,
-          ...delivery,
-          resources: money(resources),
-          obligations: money(obligations),
-          netResources: money(resources.sub(obligations)),
-          owedToOwners: current.owedToOwnersTotal,
-          pendingRecurring: allTime.pendingRecurring,
+          asOf,
+        );
+        return {
+          all,
+          rounds,
+          earnings,
+          cycleCuts: cycleCashCuts(entries, rounds, asOf),
+          position: {
+            asOf,
+            cash: cash.cash,
+            ownBalance: cash.ownBalance,
+            availableBalance: money(availableBalance),
+            receivables: money(
+              balances.reduce((s, b) => s.add(b.balance), decimal(0)),
+            ),
+            customerCredit: money(customerCredit),
+            inventoryValue: valuation.total.cost,
+            inventory: valuation,
+            ...delivery,
+            resources: money(resources),
+            obligations: money(obligations),
+            netResources: money(resources.sub(obligations)),
+            owedToOwners: cash.owedToOwners,
+            ownerBalances: cash.owners,
+            ownerAdvanceBalances: cash.advanceOwners,
+            pendingRecurring: current.pendingRecurring,
+            // Only existing stock and delivered receivables. Unreceived encargos
+            // and customer money already collected are never counted twice.
+            projectedBalance: money(
+              availableBalance
+                .add(delivery.deliveredReceivables)
+                .add(valuation.total.saleValue),
+            ),
+          },
         };
       },
       {
-        timeout: 15000,
+        timeout: 20000,
         isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead,
       },
     );
+    const { all, rounds, position, earnings, cycleCuts } = snapshot;
+    const allTime = summarize(all.map(toEntry));
     const { start, end } = monthRange(selected);
     const entries = all.map(toEntry);
+    const monthlyOpening = cashPosition(
+      entries.filter((e) => e.date < start),
+      asOf,
+    ).ownBalance;
+    const monthlyChange = cashPosition(
+      entries.filter((e) => e.date >= start && e.date < end),
+      asOf,
+    ).ownBalance;
     // Six months ending at the selected one, for the trend.
     const months = Array.from({ length: 6 }, (_, i) => {
       const [y, m] = selected.split("-").map(Number);
@@ -980,13 +1108,14 @@ export class FinanceController {
         income: s.income,
         expense: s.expense,
         result: s.result,
+        ownChange: cashPosition(
+          entries.filter((e) => e.date >= r.start && e.date < r.end),
+          asOf,
+        ).ownBalance,
       };
     });
     // Operating expenses tied to a cycle reduce that cycle's result, split
     // when bought for several cycles.
-    const rounds = await this.db.round.findMany({
-      select: { id: true, name: true, opensAt: true },
-    });
     const shares = cycleShares(
       oldestFirst(rounds),
       all
@@ -1007,8 +1136,15 @@ export class FinanceController {
     return {
       month: selected,
       monthly: summarizePeriod(entries, { start, end }),
+      monthlyFlow: {
+        openingBalance: monthlyOpening,
+        change: monthlyChange,
+        closingBalance: money(decimal(monthlyOpening).add(monthlyChange)),
+      },
       allTime,
       position,
+      earnings,
+      cycleCuts,
       months,
       owners: OWNERS.map((o) => {
         const distributed = all
@@ -1021,13 +1157,15 @@ export class FinanceController {
         return {
           ...o,
           contributed: allTime.contributed[o.key],
-          owed: allTime.owedToOwners[o.key],
+          owed: position.ownerBalances[o.key],
+          advancePending: position.ownerAdvanceBalances[o.key],
           distributed: money(distributed),
           // Their share of all the profit minus what they already received;
           // negative when they were paid ahead of the other owner.
-          suggested: money(
-            decimal(allTime.result).mul(o.share).sub(distributed),
-          ),
+          suggested:
+            earnings.net == null
+              ? null
+              : money(decimal(earnings.net).mul(o.share).sub(distributed)),
         };
       }),
       cycleExpenses: oldestFirst(rounds)

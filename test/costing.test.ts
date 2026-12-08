@@ -1,6 +1,49 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { cycleCosts, lineCost } from "../src/costing";
+test("cycles sold in jars have profit even when there is no per-pound average", () => {
+  const view = cycleCosts(
+    "r",
+    [
+      {
+        items: [
+          {
+            productId: "jar",
+            supplierId: "s",
+            product: { name: "Crema en frasco", unit: "frasco" },
+            quantity: "8",
+            unitPrice: "1000",
+            estimatedUnitCost: "750",
+            allocations: [
+              { quantity: "8", receiptItem: { effectiveUnitCost: "750" } },
+            ],
+          },
+        ],
+      },
+    ],
+    [],
+  );
+  assert.equal(view.costing.unitCost, null);
+  assert.equal(view.costing.costSources.missing, "0");
+  assert.equal(view.result, "2000.00");
+});
+test("a cycle with only stock losses reports its loss rather than a missing cost", () => {
+  const view = cycleCosts(
+    "r",
+    [],
+    [
+      {
+        productId: "q",
+        supplierId: "s",
+        roundId: "r",
+        quantity: "2",
+        unitCost: "50",
+        withdrawals: [{ reason: "LOSS", quantity: "1" }],
+      },
+    ],
+  );
+  assert.equal(view.result, "-50.00");
+});
 const lots = [
   {
     productId: "q",
@@ -124,7 +167,7 @@ test("absorbed cost values losses and samples at lot cost and keeps free stock a
   assert.equal(view.absorbed.kept.cost, "60.00");
   assert.equal(view.result, "-150.00");
 });
-test("each product carries its loss and samples, even unsold", () => {
+test("each product carries loss, samples and personal consumption, even unsold", () => {
   const view = cycleCosts(
     "r",
     [{ items: [item()] }],
@@ -149,15 +192,15 @@ test("each product carries its loss and samples, even unsold", () => {
         unitCost: "40",
         name: "Crema",
         category: "Lácteos",
-        withdrawals: [{ reason: "LOSS", quantity: "2" }],
+        withdrawals: [{ reason: "PERSONAL", quantity: "2" }],
       },
     ],
   );
   const q = view.productCosts.find((p) => p.productId === "q")!;
   const c = view.productCosts.find((p) => p.productId === "c")!;
-  assert.deepEqual([q.loss, q.sample], ["30.00", "60.00"]);
+  assert.deepEqual([q.loss, q.sample, q.personal], ["30.00", "60.00", "60.00"]);
   assert.deepEqual(
-    [c.name, c.sales, c.loss, c.orders],
+    [c.name, c.sales, c.personal, c.orders],
     ["Crema", "0.00", "80.00", 0],
   );
 });

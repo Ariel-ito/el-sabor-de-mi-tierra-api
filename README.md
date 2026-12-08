@@ -163,3 +163,14 @@ Los pagos generales tienen una sola propina, asignada al ciclo del último pendi
 `GET /finance/summary` incluye `position`: caja y bancos hasta `asOf`, cuentas por cobrar, saldo a favor de clientes, inventario utilizable al costo, reembolsos a socios y recurrentes pendientes. El balance usa una lectura consistente y no depende del mes consultado. Caja, compromisos, ganancia calculada y reparto son conceptos distintos; no se suman las cuentas por cobrar al dinero disponible. Las facturas mantienen la regla existente de salida de dinero al recibirlas.
 
 Prueba local: `npm run test:settlements` verifica sobrantes, reintentos concurrentes, correcciones, cobros tardíos y balance independiente del mes. Solo admite localhost y usa `DAIRY_TEST_EMAIL`, `DAIRY_TEST_PASSWORD` y `DAIRY_TEST_URL`.
+
+
+## Saldo propio y resultados
+
+Contabilidad muestra caja y bancos, adelantos pendientes de devolver y saldo propio (`cash − owedToOwners`). El disponible también separa saldos de clientes, anticipos por entregar y gastos recurrentes pendientes. El saldo futuro suma únicamente cuentas por cobrar de entregas realizadas y venta potencial del inventario utilizable, sin duplicar anticipos ni incluir encargos aún sin producto.
+
+`GET /finance/summary` conserva los campos anteriores y agrega `earnings` (margen realizado de entregas a costo de sus lotes, gastos y salidas no vendidas) y `cycleCuts` (cortes consecutivos por fecha real del dinero hasta el cierre previsto de cada ciclo, más movimientos posteriores). Los cortes son recalculables, no cierres contables congelados. Los repartos se comparan con ganancias realizadas sin repartir y siguen permitidos con saldo insuficiente.
+
+Los movimientos de `OWNER_ADVANCE` y `OWNER_REPAYMENT` requieren `owner`. Las devoluciones parciales se validan por socio y fecha, incluyendo edición y eliminación; un bloqueo transaccional evita pagar dos veces el mismo adelanto. `OWNER_CONTRIBUTION` conserva su significado de capital definitivo. La migración solo añade categorías; no infiere financiación ni modifica compras históricas. Los gastos personales reembolsables existentes conservan su mecanismo de devolución.
+
+Pruebas locales: `npm test` y `npm run test:finance-balance`, con `DAIRY_TEST_EMAIL`, `DAIRY_TEST_PASSWORD` y opcional `DAIRY_TEST_URL` apuntando exclusivamente a un API local con base de pruebas.
