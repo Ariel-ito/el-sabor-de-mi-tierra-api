@@ -43,9 +43,9 @@ def cycle(name):
 original = cycle('Encargo anterior')
 current = cycle('Lote recibido')
 customers = [good('POST','/customers',{'name':name+' '+tag}) for name in ('Ana','Beatriz','Carlos','Diana')]
-def order(customer, r, quantity):
+def order(customer, r, quantity, source="PREORDER"):
     return good('POST','/orders',{'roundId':r['id'],'customerId':customer['id'],'items':[{
-        'productId':p['id'],'supplierId':s['id'],'quantity':quantity,'unitPrice':'50',
+        'productId':p['id'],'supplierId':s['id'],'quantity':quantity,'unitPrice':'50','source':source,
     }]})
 def receive(quantity, received_at=now):
     purchase = good('POST','/purchases',{'id':uid(),'roundId':current['id'],'supplierId':s['id'],'orderedAt':iso(now),'items':[{
@@ -70,7 +70,7 @@ def deliver(o, quantity):
 a = order(customers[0],original,'2')
 a = good('POST','/orders/'+a['id']+'/items/'+a['items'][0]['id']+'/carry',{'version':a['version'],'roundId':current['id']})
 receive('6')
-b = order(customers[1],current,'2')
+b = order(customers[1],current,'2',source='STOCK')
 c = good('POST','/sales',{'id':uid(),'roundId':current['id'],'customerId':customers[2]['id'],'soldAt':iso(now+timedelta(minutes=1)),
     'deliverNow':False,'items':[{'productId':p['id'],'quantity':'0.5','unitPrice':'50'}]})
 lot = lots()[0]
@@ -96,7 +96,7 @@ b = deliver(b,'2')
 lot = lots()[0]
 check(not lot['reservations'] and D(lot['reserved'])==0 and D(lot['onHand'])==D('1.5'), 'completed deliveries leave only the actual extras on hand')
 receive('2', now+timedelta(seconds=30))
-d = order(customers[3],current,'2')
+d = order(customers[3],current,'2',source='STOCK')
 split = [r for l in lots() for r in l['reservations'] if r['orderId']==d['id']]
 check(len(split)==2 and sum(D(r['reservedQuantity']) for r in split)==2 and all(D(r['orderedQuantity'])==2 for r in split),
     'an order drawing from two lots shows each lot contribution without duplicating the full order')

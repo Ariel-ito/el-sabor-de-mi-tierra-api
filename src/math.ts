@@ -70,6 +70,7 @@ export function serializeOrder(order: any) {
     packingQuantities: true,
     paymentSettlements: true,
     batchOperations: true,
+    orderSupply: true,
     paid: money(paid),
     balance: money(balance),
     credit: money(credit),

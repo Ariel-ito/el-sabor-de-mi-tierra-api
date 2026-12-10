@@ -31,9 +31,9 @@ s = good('POST','/suppliers',{'name':'Proveedor acciones '+tag,'region':'Olancho
 q = good('POST','/products',{'name':'Cuajada acciones '+tag,'unit':'lb','salePrice':'70','estimatedCost':'56','defaultSupplierId':s['id']})
 b = good('POST','/products',{'name':'Pan acciones '+tag,'unit':'unidad','salePrice':'10','estimatedCost':'5','defaultSupplierId':s['id']})
 r = good('POST','/rounds',{'name':'Acciones múltiples '+tag,'opensAt':iso(now-timedelta(days=1)),'closesAt':iso(now+timedelta(days=7))})
-def create_order(label, bread=True):
+def create_order(label, bread=True, use_stock=False):
     c=good('POST','/customers',{'name':label+' '+tag})
-    items=[{'productId':q['id'],'supplierId':s['id'],'quantity':'1','unitPrice':'70'}]
+    items=[{'productId':q['id'],'supplierId':s['id'],'quantity':'1','unitPrice':'70','source':'STOCK' if use_stock else 'PREORDER'}]
     if bread: items.append({'productId':b['id'],'supplierId':s['id'],'quantity':'2','unitPrice':'10'})
     return good('POST','/orders',{'roundId':r['id'],'customerId':c['id'],'items':items})
 def receive(product, quantity, cost):
@@ -91,8 +91,8 @@ good('POST',path,deliver)
 check(all(len(get(o)['deliveries'])==2 for o in orders),'second delivery adds only the bakery; its retry cannot consume stock twice')
 good('POST',path,command('COMPLETE',orders))
 check(sum(len(get(o)['payments']) for o in orders)==8 and all(len(get(o)['deliveries'])==2 for o in orders),'already completed steps remain no-ops')
-ready=create_order('Cliente rápido',False)
-missing=create_order('Cliente sin pan',True)
+ready=create_order('Cliente rápido',False,use_stock=True)
+missing=create_order('Cliente sin pan',True,use_stock=True)
 before=get(ready)
 stale=command('COMPLETE',[ready,missing]); stale['orders'][1]['version']+=1
 check(call('POST',path,stale)[0]==409,'stale review blocks the combined command atomically')
@@ -122,7 +122,7 @@ with ThreadPoolExecutor(max_workers=2) as pool:
     races=list(pool.map(lambda body:call('POST',path,body),[concurrent,{**concurrent,'id':uid()}]))
 check(sorted(status for status,_ in races)==[201,409],'different commands competing for the same reviewed debt cannot both charge it')
 check(len(get(competing)['payments'])==1 and get(competing)['balance']=='0.00','concurrent distinct commands record exactly one payment')
-reviewed=create_order('Revisión disponible',True)
+reviewed=create_order('Revisión disponible',True,use_stock=True)
 planned=command('DELIVER',[reviewed])
 receive(b,'2','5')
 good('POST',path,planned)
@@ -130,7 +130,7 @@ reviewed=get(reviewed)
 check(reviewed['deliveryStatus']=='PARTIAL' and next(i for i in reviewed['items'] if i['productId']==b['id'])['deliveredQuantity']=='0','products arriving after the review are not silently included in the delivery')
 good('POST',path,command('COMPLETE',[reviewed]))
 check(get(reviewed)['deliveryStatus']=='DELIVERED' and get(reviewed)['paymentStatus']=='PAID','a fresh review can complete newly arrived stock')
-no_stock=create_order('Sin producto recibido',True)
+no_stock=create_order('Sin producto recibido',True,use_stock=True)
 only_bread=next(i for i in get(no_stock)['items'] if i['productId']==b['id'])
 # A zero-quantity reviewed line remains pending even when another line is available.
 half=command('DELIVER',[no_stock])

@@ -158,6 +158,8 @@ model Order {
 
 model OrderItem {
   source            String            @default("PREORDER")
+  // New preorders wait for receipts recorded after this choice. Null preserves legacy reservations.
+  supplyAfter       DateTime?
   allocations       StockAllocation[]
   deliveryItems     DeliveryItem[]
   totalAmount       Decimal?          @db.Decimal(12, 2)

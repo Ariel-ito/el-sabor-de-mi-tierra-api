@@ -174,3 +174,11 @@ Contabilidad muestra caja y bancos, adelantos pendientes de devolver y saldo pro
 Los movimientos de `OWNER_ADVANCE` y `OWNER_REPAYMENT` requieren `owner`. Las devoluciones parciales se validan por socio y fecha, incluyendo edición y eliminación; un bloqueo transaccional evita pagar dos veces el mismo adelanto. `OWNER_CONTRIBUTION` conserva su significado de capital definitivo. La migración solo añade categorías; no infiere financiación ni modifica compras históricas. Los gastos personales reembolsables existentes conservan su mecanismo de devolución.
 
 Pruebas locales: `npm test` y `npm run test:finance-balance`, con `DAIRY_TEST_EMAIL`, `DAIRY_TEST_PASSWORD` y opcional `DAIRY_TEST_URL` apuntando exclusivamente a un API local con base de pruebas.
+
+### Abastecimiento de encargos
+
+Los nuevos productos de un encargo usan `PREORDER` por defecto y esperan recepciones registradas después de esa elección (`supplyAfter`, calculado en el servidor). `STOCK` sigue siendo una selección explícita del inventario vigente. Se conserva la validación de vencimiento y fecha real de recepción. Los registros anteriores con `supplyAfter = null` mantienen su política y reservas; no se reclasifican automáticamente.
+
+`POST /orders/:id/supply` recibe `{version, roundId, items: [{orderItemId, quantity}]}` y convierte únicamente las cantidades pendientes a una nueva recepción del ciclo abierto elegido. Mantiene entregas, pagos y el total acordado aun al dividir líneas con totales fijos. Reinicia el empaque pendiente de los productos afectados, libera solo las reservas necesarias y deja auditoría `SUPPLY_CHANGE`, bajo el mismo bloqueo de inventario y control de versión. No crea compras ni modifica facturas: la necesidad aparece en el resumen de compras y descuenta lo que ya está pedido.
+
+Antes de usarlo se requiere `202612100001_order_supply`. Prueba local: `npm run test:order-supply`, con las variables `DAIRY_TEST_URL`, `DAIRY_TEST_EMAIL` y `DAIRY_TEST_PASSWORD`; el script solo acepta localhost.

@@ -285,6 +285,20 @@ export class OrderPatchDto {
   @Type(() => ItemDto)
   items?: ItemDto[];
 }
+export class OrderSupplyItemDto {
+  @IsUUID() orderItemId!: string;
+  @Matches(QUANTITY) quantity!: string;
+}
+export class OrderSupplyDto {
+  @IsInt() @Min(1) version!: number;
+  @IsUUID() roundId!: string;
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(100)
+  @ValidateNested({ each: true })
+  @Type(() => OrderSupplyItemDto)
+  items!: OrderSupplyItemDto[];
+}
 
 export class PurchaseLineDto {
   @IsUUID() productId!: string;

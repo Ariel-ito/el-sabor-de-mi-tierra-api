@@ -32,8 +32,8 @@ c=good('POST','/customers',{'name':'Cliente empaque '+tag})
 p1=good('POST','/products',{'name':'Cuajada empaque '+tag,'unit':'lb','salePrice':'70','estimatedCost':'50','defaultSupplierId':s1['id']})
 p2=good('POST','/products',{'name':'Rosquillas empaque '+tag,'unit':'unidad','salePrice':'5','estimatedCost':'3','defaultSupplierId':s2['id']})
 r=good('POST','/rounds',{'name':'Empaque QA '+tag,'opensAt':iso(now-timedelta(days=1)),'closesAt':iso(now+timedelta(days=7))})
-def new_order(lines):
-    return good('POST','/orders',{'roundId':r['id'],'customerId':c['id'],'partialOk':False,'items':[{'productId':p['id'],'supplierId':s['id'],'quantity':str(q),'unitPrice':p['salePrice']} for p,s,q in lines]})
+def new_order(lines, from_stock=False):
+    return good('POST','/orders',{'roundId':r['id'],'customerId':c['id'],'partialOk':False,'items':[{'productId':p['id'],'supplierId':s['id'],'quantity':str(q),'unitPrice':p['salePrice'],'source':'STOCK' if from_stock else 'PREORDER'} for p,s,q in lines]})
 o=new_order([(p1,s1,2),(p2,s2,20)])
 path='/orders/'+o['id']
 def get(): return good('GET',path)
@@ -111,7 +111,7 @@ check(line(p1)['packedQuantity']=='2' and line(p3)['packedQuantity']=='0','addin
 pack(p1,'0.5','EDIT')
 # Delivery without manual packing is confirmed preparation, including retries.
 receipt(p3,s1,'2.5')
-auto=new_order([(p3,s1,1)])
+auto=new_order([(p3,s1,1)],from_stock=True)
 delivery={'id':uid(),'version':auto['version'],'deliveredAt':iso(now+timedelta(minutes=2)),'items':[{'orderItemId':auto['items'][0]['id'],'quantity':'0.5'}]}
 auto=good('POST','/orders/'+auto['id']+'/deliveries',delivery)
 check(auto['items'][0]['packedQuantity']=='0' and auto['items'][0]['totalPackedQuantity']=='0.5','delivery automatically confirms packing without a manual step')
@@ -123,7 +123,7 @@ sale=good('POST','/sales',{'id':uid(),'roundId':r['id'],'customerId':c['id'],'so
 check(sale['items'][0]['totalPackedQuantity']=='0.5','immediately delivered sales also count as packed')
 p4=good('POST','/products',{'name':'Quesillo límite '+tag,'unit':'lb','salePrice':'70','estimatedCost':'50','defaultSupplierId':s1['id']})
 receipt(p4,s1,2)
-new_order([(p4,s1,1)])
+new_order([(p4,s1,1)],from_stock=True)
 lot=next(l for l in good('GET','/inventory') if l['productId']==p4['id'])
 check(lot['onHand']=='2' and lot['reserved']=='1' and lot['available']=='1','withdrawal fixture separates reserved and free stock')
 check(call('POST','/inventory/withdrawals',{'id':uid(),'receiptItemId':lot['id'],'quantity':'10','reason':'SAMPLE'})[0]==400,'backend rejects withdrawal above the free amount')

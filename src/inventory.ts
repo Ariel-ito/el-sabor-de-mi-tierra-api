@@ -2,6 +2,7 @@ import { BadRequestException, ConflictException } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
 import { decimal, saleTotal } from "./math";
 import { stockFirstWithinOrders } from "./order-allocation";
+import { acceptsReceipt } from "./order-supply";
 // All inventory/order mutations acquire this lock before any row locks.
 // Serializes the small private workspace and prevents overselling across cycles.
 export async function stockLock(tx: Prisma.TransactionClient) {
@@ -85,6 +86,7 @@ export async function inventory(tx: Prisma.TransactionClient, at = new Date()) {
       cycleName: l.purchaseItem.purchase.round.name,
       roundId: l.purchaseItem.purchase.roundId,
       receivedAt: l.receipt.receivedAt,
+      recordedAt: l.receipt.createdAt,
       invoice: l.receipt.invoice,
       quantity: l.quantity.toString(),
       available: l.quantity.sub(assigned).sub(withdrawn).toString(),
@@ -177,7 +179,8 @@ export async function allocateStock(
       if (
         a.quantity.gt(a.delivered) &&
         (expiredOn(a.receiptItem.expiresAt, date) ||
-          a.receiptItem.receipt.receivedAt > date)
+          a.receiptItem.receipt.receivedAt > date ||
+          !acceptsReceipt(item, a.receiptItem.receipt.createdAt))
       ) {
         if (item.packedQuantity.gt(0)) {
           await tx.orderItem.update({
@@ -220,6 +223,7 @@ export async function allocateStock(
       const at = dateFor(item);
       if (expiredOn(lot.expiresAt, at) || new Date(lot.receivedAt) > at)
         continue;
+      if (!acceptsReceipt(item, lot.recordedAt)) continue;
       // Encargo lines draw from their own cycle, or from the cycle a pending
       // line was carried to; STOCK lines (stock added to an encargo and every
       // walk-in sale) use free stock of any cycle, oldest first.

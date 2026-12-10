@@ -1,6 +1,7 @@
 import { assertQuantity } from "./units";
 import { randomUUID } from "node:crypto";
 import { settlePayment } from "./settlement";
+import { splitSupply } from "./order-supply";
 import { accountBalance } from "./accounts.controller";
 import {
   BadRequestException,
@@ -29,6 +30,7 @@ import {
   OrderCancelDto,
   OrderDto,
   OrderPatchDto,
+  OrderSupplyDto,
   PaymentDto,
   VoidPaymentDto,
   PaymentEditDto,
@@ -394,10 +396,17 @@ export class OrdersController {
         old &&
         old.productId === item.productId &&
         old.supplierId === item.supplierId;
+      const source = item.source ?? old?.source ?? "PREORDER";
       return {
         ...item,
         id: old?.id,
-        source: item.source ?? old?.source ?? "PREORDER",
+        source,
+        supplyAfter:
+          source === "STOCK"
+            ? null
+            : preserve && old.source === source
+              ? (old.supplyAfter ?? null)
+              : new Date(),
         totalAmount: item.totalAmount ?? null,
         unitPrice:
           item.totalAmount !== undefined
@@ -474,12 +483,22 @@ export class OrdersController {
             throw new BadRequestException(
               "No puedes quitar o sustituir un producto entregado.",
             );
-          if (!next || !same || !old.quantity.eq(next.quantity))
+          const sourceChanged = !!next && old.source !== next.source;
+          if (sourceChanged && old.allocations.some((a) => a.delivered.gt(0)))
+            throw new ConflictException(
+              "Usa Cambiar a por encargo para modificar solo lo pendiente de una entrega parcial.",
+            );
+          if (
+            !next ||
+            !same ||
+            sourceChanged ||
+            !old.quantity.eq(next.quantity)
+          )
             await releaseForEdit(
               tx,
               old.id,
               same ? next!.quantity : "0",
-              !!same,
+              !!same && !sourceChanged,
             );
           if (!next) await tx.orderItem.delete({ where: { id: old.id } });
         }
@@ -497,6 +516,150 @@ export class OrdersController {
       await audit(tx, req.actor.id, "Order", id, "UPDATE", before, after);
       return serializeOrder(after);
     });
+  }
+  // Change only pending supply, preserving deliveries, agreed totals and payments.
+  @Post("orders/:id/supply") changeSupply(
+    @Param("id", ParseUUIDPipe) id: string,
+    @Body() body: OrderSupplyDto,
+    @Req() req: AuthRequest,
+  ) {
+    return this.db.$transaction(
+      async (tx) => {
+        await stockLock(tx);
+        const before = await tx.order.findUnique({
+          where: { id },
+          include: orderInclude,
+        });
+        if (!before || before.kind !== "ENCARGO")
+          throw new NotFoundException("Encargo no encontrado.");
+        if (before.cancelledAt)
+          throw new ConflictException("Este encargo está cancelado.");
+        if (before.version !== body.version)
+          throw new ConflictException(
+            "El encargo cambió; actualiza antes de cambiar su abastecimiento.",
+          );
+        const target = await lockRound(tx, body.roundId);
+        if (target.status !== "OPEN")
+          throw new ConflictException(
+            "Elige un ciclo abierto para pedir el producto.",
+          );
+        const seen = new Set<string>();
+        const plans = body.items.map((change) => {
+          const item = before.items.find((i) => i.id === change.orderItemId);
+          if (!item || seen.has(item.id))
+            throw new BadRequestException("Producto inválido o repetido.");
+          seen.add(item.id);
+          assertQuantity(item.product.unit, change.quantity, item.product.name);
+          const delivered = item.allocations.reduce(
+            (sum, a) => sum.add(a.delivered),
+            decimal(0),
+          );
+          return {
+            item,
+            change,
+            ...splitSupply(item, delivered, change.quantity),
+          };
+        });
+        if (
+          before.items.length +
+            plans.filter((p) => p.keptQuantity.gt(0)).length >
+          100
+        )
+          throw new BadRequestException(
+            "El encargo admite hasta 100 líneas; cambia menos productos a la vez.",
+          );
+        const supplyAfter = new Date();
+        const fulfillRoundId = target.id === before.roundId ? null : target.id;
+        for (const {
+          item,
+          change,
+          keptQuantity,
+          keptAmount,
+          movedAmount,
+        } of plans) {
+          // Release only the moved share. Delivered allocations and the remaining
+          // reservation keep their lot links; preparation of this product is reset.
+          let release = Prisma.Decimal.max(
+            0,
+            item.allocations
+              .reduce((sum, a) => sum.add(a.quantity), decimal(0))
+              .sub(keptQuantity),
+          );
+          for (const allocation of item.allocations) {
+            const take = Prisma.Decimal.min(
+              release,
+              allocation.quantity.sub(allocation.delivered),
+            );
+            if (take.lte(0)) continue;
+            const quantity = allocation.quantity.sub(take);
+            if (quantity.isZero())
+              await tx.stockAllocation.delete({ where: { id: allocation.id } });
+            else
+              await tx.stockAllocation.update({
+                where: { id: allocation.id },
+                data: { quantity },
+              });
+            release = release.sub(take);
+          }
+          if (keptQuantity.isZero()) {
+            await tx.orderItem.update({
+              where: { id: item.id },
+              data: {
+                source: "PREORDER",
+                supplyAfter,
+                fulfillRoundId,
+                packedAt: null,
+                packedQuantity: 0,
+              },
+            });
+          } else {
+            await tx.orderItem.update({
+              where: { id: item.id },
+              data: {
+                quantity: keptQuantity,
+                totalAmount: keptAmount,
+                packedAt: null,
+                packedQuantity: 0,
+              },
+            });
+            await tx.orderItem.create({
+              data: {
+                orderId: id,
+                productId: item.productId,
+                supplierId: item.supplierId,
+                quantity: change.quantity,
+                unitPrice: item.unitPrice,
+                totalAmount: movedAmount,
+                estimatedUnitCost: item.estimatedUnitCost,
+                source: "PREORDER",
+                supplyAfter,
+                fulfillRoundId,
+              },
+            });
+          }
+        }
+        await tx.order.update({
+          where: { id },
+          data: { version: { increment: 1 } },
+        });
+        await allocateStock(tx);
+        const after = await tx.order.findUniqueOrThrow({
+          where: { id },
+          include: orderInclude,
+        });
+        await audit(
+          tx,
+          req.actor.id,
+          "Order",
+          id,
+          "SUPPLY_CHANGE",
+          before,
+          after,
+        );
+        return serializeOrder(after);
+      },
+      { timeout: 15000 },
+    );
   }
   @Post("orders/:id/payments") async pay(
     @Param("id", ParseUUIDPipe) id: string,
