@@ -19,6 +19,7 @@
     "test:inventory-reservations": "python3 test/inventory-reservations.py",
     "test:repairs": "python3 test/repairs.py",
     "test:customer-payments": "python3 test/customer-payments.py",
+    "test:collection-scopes": "python3 test/collection-scopes.py",
     "test:packing": "python3 test/packing.py",
     "test:order-supply": "python3 test/order-supply.py",
     "test:settlements": "python3 test/settlements.py",

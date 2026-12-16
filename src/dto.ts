@@ -565,7 +565,15 @@ export class OrderBatchDto {
   @Type(() => BatchOrderDto)
   orders!: BatchOrderDto[];
 }
-export class CustomerPaymentDto {
+export class CollectionScopeDto {
+  @ValidateIf((_o, v) => v !== undefined)
+  @IsIn(["ALL", "CURRENT", "PREVIOUS"])
+  scope?: "ALL" | "CURRENT" | "PREVIOUS";
+  @ValidateIf((_o, v) => v !== undefined)
+  @IsUUID()
+  roundId?: string;
+}
+export class CustomerPaymentDto extends CollectionScopeDto {
   @IsUUID() id!: string;
   @Matches(MONEY) amount!: string;
   @IsIn(["CASH", "TRANSFER"]) method!: string;

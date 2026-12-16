@@ -10,6 +10,7 @@ import {
   ParseUUIDPipe,
   Post,
   Req,
+  Query,
   UseGuards,
 } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
@@ -19,6 +20,7 @@ import { audit, AuthGuard, AuthRequest, Db } from "./core";
 import {
   AccountMoveDto,
   CustomerPaymentDto,
+  CollectionScopeDto,
   ApplyCreditDto,
   OrderCreditDto,
   VoidPaymentDto,
@@ -33,6 +35,8 @@ import {
 } from "./math";
 import { allocateCustomerPayment } from "./customer-payments";
 import { settlePayment } from "./settlement";
+import { collectionScope, collectionScopeKey } from "./collection-scope";
+import { deliveryBalances } from "./business-position";
 type Tx = Prisma.TransactionClient;
 const SIGN: Record<string, number> = {
   DEPOSIT: 1,
@@ -69,12 +73,26 @@ export class AccountsController {
     return this.db.$transaction(async (tx) => {
       await stockLock(tx);
       const notes = body.notes?.trim() || null;
+      const requestedScope = collectionScopeKey(body);
       const prior = await tx.customerPayment.findUnique({
         where: { id: body.id },
         include: { payments: true, excess: true },
       });
       if (prior) {
+        const recorded = await tx.auditLog.findFirst({
+          where: {
+            entityType: "CustomerPayment",
+            entityId: body.id,
+            action: "CREATE",
+          },
+          select: { after: true },
+        });
+        const priorScope = (
+          recorded?.after as { collectionScope?: typeof requestedScope } | null
+        )?.collectionScope ?? { scope: "ALL", roundId: null };
         if (
+          priorScope.scope !== requestedScope.scope ||
+          priorScope.roundId !== requestedScope.roundId ||
           prior.customerId !== customerId ||
           !prior.amount.eq(body.amount) ||
           prior.method !== body.method ||
@@ -114,8 +132,9 @@ export class AccountsController {
       notFuture(body.paidAt);
       if (decimal(body.amount).lte(0))
         throw new BadRequestException("El monto debe ser mayor que cero.");
+      const selected = await collectionScope(tx, body);
       const orders = await tx.order.findMany({
-        where: { customerId, cancelledAt: null },
+        where: { customerId, cancelledAt: null, ...selected.where },
         include: orderInclude,
         orderBy: [{ createdAt: "asc" }, { id: "asc" }],
       });
@@ -213,6 +232,7 @@ export class AccountsController {
           paidAt: body.paidAt,
           notes,
           payments,
+          collectionScope: requestedScope,
         },
       );
       return result;
@@ -314,9 +334,11 @@ export class AccountsController {
     });
   }
   // Who owes us, across every cycle, and who has money with us.
-  @Get("collections") async collections() {
+  @Get("collections") async collections(@Query() query: CollectionScopeDto) {
+    const selected = await collectionScope(this.db, query);
     const [orders, credits] = await Promise.all([
       this.db.order.findMany({
+        where: selected.where,
         include: { ...orderInclude, round: true },
         orderBy: { createdAt: "asc" },
       }),
@@ -336,6 +358,8 @@ export class AccountsController {
             phoneCountryCode: customer.phoneCountryCode,
           },
           owed: decimal(0),
+          deliveredOwed: decimal(0),
+          pendingDeliveryOwed: decimal(0),
           orderCredit: decimal(0),
           account: decimal(0),
           orders: [] as any[],
@@ -349,6 +373,11 @@ export class AccountsController {
       r.owed = r.owed.add(balance);
       r.orderCredit = r.orderCredit.add(credit);
       const view = serializeOrder(o);
+      const delivery = deliveryBalances([o]);
+      r.deliveredOwed = r.deliveredOwed.add(delivery.deliveredReceivables);
+      r.pendingDeliveryOwed = r.pendingDeliveryOwed.add(
+        delivery.pendingReceivables,
+      );
       r.orders.push({
         id: o.id,
         kind: o.kind,
@@ -360,6 +389,8 @@ export class AccountsController {
         balance: view.balance,
         credit: view.credit,
         deliveryStatus: view.deliveryStatus,
+        deliveredBalance: delivery.deliveredReceivables,
+        pendingDeliveryBalance: delivery.pendingReceivables,
         // What it was, for the message that explains the balance.
         delivery: view.delivery,
         shippingFee: view.shippingFee,
@@ -381,6 +412,8 @@ export class AccountsController {
       .map((r) => ({
         ...r,
         owed: money(r.owed),
+        deliveredOwed: money(r.deliveredOwed),
+        pendingDeliveryOwed: money(r.pendingDeliveryOwed),
         orderCredit: money(r.orderCredit),
         account: money(r.account),
       }));
@@ -392,6 +425,8 @@ export class AccountsController {
       account: sum("account"),
       customerPayments: true,
       paymentSettlements: true,
+      collectionScopes: true,
+      scope: selected.scope,
     };
   }
   // Everything about one customer at a glance: what they buy, what they
